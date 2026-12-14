@@ -125,7 +125,8 @@ cp AI_Server/.env.example AI_Server/.env
 
 주요 수정 항목:
 - `GEMINI_API_KEY` — Google AI Studio에서 발급 (https://aistudio.google.com)
-- `GEMINI_MODEL` — 챗봇이 쓰는 Gemini 모델 (생략 시 `gemini-3.5-flash`)
+- `GEMINI_MODEL` — 챗봇이 먼저 쓰는 Gemini 모델 (생략 시 `gemini-2.5-flash`)
+- `GEMINI_FALLBACK_MODELS` — 먼저 쓰는 모델이 붐비거나(503·429) 15초 안에 답하지 않을 때 차례로 쓸 모델, 쉼표 구분 (생략 시 `gemini-2.5-flash,gemini-3.5-flash-lite,gemini-3.5-flash`, 중복은 건너뜀)
 - `DB_PASSWORD` — MySQL 비밀번호
 
 패키지를 설치한다 (최초 1회).

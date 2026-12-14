@@ -1,13 +1,62 @@
 import os
+import time
 import requests
 from datetime import datetime
+from typing import Optional
 from dotenv import load_dotenv
 
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-# gemini-2.5-flash는 2026-11 기준 503(high demand)이 지속되어 기본값을 3.5-flash로 변경
-GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash')
+# 한 모델이 붐비면(503 high demand·응답 없음) 다음 모델로 넘어간다. 2026-11에는 2.5-flash가,
+# 2026-12-15에는 3.5-flash가 503이나 25초 넘는 무응답을 냈다. GEMINI_MODEL이 먼저,
+# GEMINI_FALLBACK_MODELS(쉼표 구분, 중복은 건너뜀)가 차례로 뒤에 시도된다.
+GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
+GEMINI_FALLBACK_MODELS = os.getenv('GEMINI_FALLBACK_MODELS', 'gemini-2.5-flash,gemini-3.5-flash-lite,gemini-3.5-flash')
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+# 모델 하나당 최대 대기와 전체 대기. 프록시(Cloudflare 100초)보다 짧게 둔다.
+GEMINI_TIMEOUT_SECONDS = 15
+GEMINI_TOTAL_SECONDS = 45
+# 이 응답이면 다른 모델로 넘어간다. 400·401·403(키·요청 문제)은 모델을 바꿔도 같으므로 멈춘다.
+_TRY_NEXT_STATUS = {404, 429, 500, 502, 503, 504}
+
+
+def _gemini_models() -> list[str]:
+    models = [GEMINI_MODEL] + GEMINI_FALLBACK_MODELS.split(',')
+    return list(dict.fromkeys(m.strip() for m in models if m.strip()))
+
+
+def _generate(prompt: str) -> Optional[str]:
+    """모델을 차례로 시도해 첫 답을 돌려준다. 모두 실패하면 None. 키는 URL이 아니라 헤더로 보내 로그에 남지 않게 한다."""
+    deadline = time.monotonic() + GEMINI_TOTAL_SECONDS
+    for model in _gemini_models():
+        remaining = deadline - time.monotonic()
+        if remaining < 3:
+            break
+        try:
+            response = requests.post(
+                GEMINI_URL.format(model=model),
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=min(GEMINI_TIMEOUT_SECONDS, remaining),
+            )
+        except requests.RequestException as e:
+            print(f"[Gemini] {model} 연결 실패: {type(e).__name__}")
+            continue
+        if response.status_code == 200:
+            try:
+                return response.json()['candidates'][0]['content']['parts'][0]['text']
+            except (ValueError, KeyError, IndexError):
+                print(f"[Gemini] {model} 응답 구조 오류")
+                continue
+        try:
+            error = response.json().get('error', {})
+        except ValueError:
+            error = {}
+        print(f"[Gemini] {model} 실패 ({response.status_code} {error.get('status', '')}): {str(error.get('message', ''))[:200]}")
+        if response.status_code not in _TRY_NEXT_STATUS:
+            break
+    return None
 
 
 def _load_site_guide() -> str:
@@ -216,10 +265,6 @@ def get_chat_response(user_id: int, user_message: str, get_db_cursor) -> dict:
                 + user_context
             )
 
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-        )
         prompt = (
             "당신은 BankScope 은행 AI 상담원입니다. "
             "아래 참조 데이터를 바탕으로 고객 질문에 친절하고 정확하게 답변하세요. "
@@ -235,21 +280,8 @@ def get_chat_response(user_id: int, user_message: str, get_db_cursor) -> dict:
             f"[고객 질문]\n{user_message}"
         )
 
-        response = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=30
-        )
-        result = response.json()
-
-        if response.status_code == 200:
-            try:
-                ai_content = result['candidates'][0]['content']['parts'][0]['text']
-            except (KeyError, IndexError):
-                print(f"응답 구조 오류: {result}")
-                ai_content = "답변 생성 과정에서 오류가 발생했습니다."
-        else:
-            print(f"API 실패 ({response.status_code}): {result}")
+        ai_content = _generate(prompt)
+        if ai_content is None:
             ai_content = "죄송합니다. 서비스 응답에 실패했습니다. 잠시 후 다시 시도해주세요."
 
         return {
